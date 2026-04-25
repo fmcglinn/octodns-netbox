@@ -1,7 +1,7 @@
 import pytest
 import requests_mock
 from octodns.record import Record
-from octodns.zone import Zone
+from octodns.zone import DuplicateRecordException, Zone
 from pydantic import ValidationError
 
 from octodns_netbox import NetboxSource
@@ -1124,6 +1124,185 @@ class TestNetboxSourcePopulateNormal:
             url="http://netbox.example.com/",
             token="testtoken",
             field_name="dns_name",
+        )
+        source.populate(zone)
+
+        assert "Skipping subzone record" in caplog.text
+        assert len(zone.records) == 6
+
+
+class TestNetboxSourcePopulateShouldReplace:
+    """Tests for the populate_should_replace config option.
+
+    These tests cover collisions between records produced by NetboxSource and
+    records previously populated in the same Zone (typically by an earlier
+    source in a multi-source composition).
+    """
+
+    @staticmethod
+    def _seed(zone, name, values, type_="PTR", ttl=60):
+        record = Record.new(zone, name, {"type": type_, "ttl": ttl, "values": values})
+        zone.add_record(record)
+        return record
+
+    @staticmethod
+    def _find(zone, name, type_):
+        return [r for r in zone.records if r.name == name and r._type == type_]
+
+    def test_default_behavior_raises_on_collision(self):
+        # Earlier source has already populated this PTR; NetboxSource without
+        # the flag must raise on the collision (existing behavior preserved).
+        zone = Zone("2.0.192.in-addr.arpa.", [])
+        self._seed(zone, "1", ["legacy.example.com."])
+
+        source = NetboxSource(
+            "test", url="http://netbox.example.com/", token="testtoken"
+        )
+        with pytest.raises(DuplicateRecordException):
+            source.populate(zone)
+
+    def test_explicit_false_raises_on_collision(self):
+        # populate_should_replace=False is identical to the flag being absent.
+        zone = Zone("2.0.192.in-addr.arpa.", [])
+        self._seed(zone, "1", ["legacy.example.com."])
+
+        source = NetboxSource(
+            "test",
+            url="http://netbox.example.com/",
+            token="testtoken",
+            populate_should_replace=False,
+        )
+        with pytest.raises(DuplicateRecordException):
+            source.populate(zone)
+
+    def test_replace_overrides_with_different_values(self):
+        # NetboxSource with the flag overwrites the earlier source's record.
+        zone = Zone("2.0.192.in-addr.arpa.", [])
+        self._seed(zone, "1", ["legacy.example.com."])
+
+        source = NetboxSource(
+            "test",
+            url="http://netbox.example.com/",
+            token="testtoken",
+            populate_should_replace=True,
+        )
+        source.populate(zone)
+
+        records = self._find(zone, "1", "PTR")
+        assert len(records) == 1
+        assert records[0].values == ["description-192-0-2-1.example.com."]
+
+    def test_replace_with_identical_values_no_exception(self):
+        # No spurious raise when the colliding value happens to be equal.
+        zone = Zone("2.0.192.in-addr.arpa.", [])
+        self._seed(zone, "1", ["description-192-0-2-1.example.com."])
+
+        source = NetboxSource(
+            "test",
+            url="http://netbox.example.com/",
+            token="testtoken",
+            populate_should_replace=True,
+        )
+        source.populate(zone)
+
+        records = self._find(zone, "1", "PTR")
+        assert len(records) == 1
+        assert records[0].values == ["description-192-0-2-1.example.com."]
+
+    def test_replace_on_empty_zone_no_op(self):
+        # No collision exists; populate proceeds normally regardless of flag.
+        zone = Zone("2.0.192.in-addr.arpa.", [])
+        source = NetboxSource(
+            "test",
+            url="http://netbox.example.com/",
+            token="testtoken",
+            populate_should_replace=True,
+        )
+        source.populate(zone)
+
+        assert len(zone.records) == 2
+
+    def test_asymmetric_ordering_later_non_replacer_raises(self):
+        # An earlier source's replace=True does not exempt later sources from
+        # the collision check. The later source must opt into replace itself.
+        zone = Zone("2.0.192.in-addr.arpa.", [])
+        record = Record.new(
+            zone,
+            "1",
+            {"type": "PTR", "ttl": 60, "values": ["earlier-replacer.example.com."]},
+        )
+        zone.add_record(record, replace=True)
+
+        source = NetboxSource(
+            "test", url="http://netbox.example.com/", token="testtoken"
+        )
+        with pytest.raises(DuplicateRecordException):
+            source.populate(zone)
+
+    def test_multivalue_ptr_with_replace_working_pattern(self):
+        # The intended sweet spot: NetBox carries the full multi-value PTR
+        # set (one IP record with comma-separated dns_name/description), an
+        # earlier source's legacy single-value PTR is wholesale-replaced by
+        # NetBox's multi-value record.
+        zone = Zone("2.0.192.in-addr.arpa.", [])
+        # Position "2" in the octet_boundary fixture has a comma-separated
+        # description producing two values when multivalue_ptr=True.
+        self._seed(zone, "2", ["legacy.example.com."])
+
+        source = NetboxSource(
+            "test",
+            url="http://netbox.example.com/",
+            token="testtoken",
+            multivalue_ptr=True,
+            populate_should_replace=True,
+        )
+        source.populate(zone)
+
+        records = self._find(zone, "2", "PTR")
+        assert len(records) == 1
+        assert sorted(records[0].values) == sorted(
+            [
+                "description-192-0-2-2.example.com.",
+                "description-multiptr-192-0-2-2.example.com.",
+            ]
+        )
+
+    def test_subset_replacement_shrinks_record(self):
+        # replace=True is wholesale, not "assert at least these values are
+        # present". A NetboxSource record with a smaller value set than the
+        # earlier source's record SHRINKS the result.
+        zone = Zone("2.0.192.in-addr.arpa.", [])
+        self._seed(
+            zone,
+            "1",
+            [
+                "description-192-0-2-1.example.com.",
+                "extra-1.example.com.",
+                "extra-2.example.com.",
+            ],
+        )
+
+        source = NetboxSource(
+            "test",
+            url="http://netbox.example.com/",
+            token="testtoken",
+            populate_should_replace=True,
+        )
+        source.populate(zone)
+
+        records = self._find(zone, "1", "PTR")
+        assert len(records) == 1
+        assert records[0].values == ["description-192-0-2-1.example.com."]
+
+    def test_subzone_exception_caught_with_replace(self, caplog):
+        # SubzoneRecordException handling is unaffected by populate_should_replace.
+        zone = Zone("example.com.", {"subdomain1"})
+        source = NetboxSource(
+            "test",
+            url="http://netbox.example.com/",
+            token="testtoken",
+            field_name="dns_name",
+            populate_should_replace=True,
         )
         source.populate(zone)
 

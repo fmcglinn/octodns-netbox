@@ -118,6 +118,12 @@ providers:
     # If `false`, the first FQDN value in the field will be used.
     multivalue_ptr: true
 
+    # Override earlier sources on collision (Optional, default: `false`)
+    # If `true`, records from this source overwrite records previously populated
+    # by earlier sources at the same (name, type), rather than raising
+    # DuplicateRecordException.
+    populate_should_replace: false
+
   route53:
     class: octodns_route53.Route53Provider
     access_key_id: env/AWS_ACCESS_KEY_ID

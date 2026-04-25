@@ -68,6 +68,7 @@ class NetboxSourceConfig(BaseModel):
         None
     )
     populate_subdomains: bool = True
+    populate_should_replace: bool = False
     ttl: int = 60
     ssl_verify: bool = True
     log: logging.Logger
@@ -441,7 +442,11 @@ class NetboxSource(BaseSource, NetboxSourceConfig):
         """
         for record in Record.from_rrs(zone, rrs, lenient=lenient):
             try:
-                zone.add_record(record, lenient=lenient)
+                zone.add_record(
+                    record,
+                    lenient=lenient,
+                    replace=self.populate_should_replace,
+                )
             except SubzoneRecordException:
                 self.log.warning(f"Skipping subzone record: {record}")
 
